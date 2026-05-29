@@ -1,0 +1,268 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include "driver/i2s_std.h"
+#include <math.h>
+
+// Wi-Fi Configuration
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+// Hardware I2S Pins
+#define I2S_BCLK        GPIO_NUM_26
+#define I2S_WS          GPIO_NUM_25
+#define I2S_DO          GPIO_NUM_22
+
+WebServer server(80);
+i2s_chan_handle_t tx_handle = NULL;
+const int sample_rate = 22050;
+
+// --- ADVANCED SYNTH ENGINE PARAMETERS ---
+volatile bool is_playing = false;
+volatile float master_volume = 0.2;
+volatile int wave_type = 1;         // 0=Sine, 1=Square, 2=Saw, 3=Triangle
+
+// Oscillators
+volatile float osc_pitch = 440.0;
+volatile float sub_osc_mix = 0.0;   // Volume of sub-octave (-1 octave down)
+volatile float pulse_width = 0.5;   // Square wave duty cycle
+
+// LFO (Low Frequency Oscillator) Modulation
+volatile float lfo_freq = 5.0;      // Speed of modulation (Hz)
+volatile float lfo_depth = 0.0;     // How much it changes the pitch
+volatile int lfo_wave = 0;          // 0=Sine, 1=Square
+
+// Envelope (Attack/Decay)
+volatile float env_attack = 0.01;   // Time to hit max volume (seconds)
+volatile float env_decay = 0.2;     // Time to fade out (seconds)
+volatile bool trigger_envelope = false;
+
+// Step Sequencer / Arpeggiator
+volatile bool seq_active = false;
+volatile float seq_speed = 4.0;     // Steps per second
+int seq_steps[4] = {1, 1, 1, 1};    // Pitch multipliers
+int current_step = 0;
+unsigned long last_step_time = 0;
+
+// Internal Phase Counters
+float phase_main = 0.0;
+float phase_sub = 0.0;
+float phase_lfo = 0.0;
+float env_time = 0.0;
+bool env_is_decaying = false;
+float current_amplitude = 1.0;
+
+void init_i2s_hardware() {
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+    i2s_new_channel(&chan_cfg, &tx_handle, NULL);
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate),
+        .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = { .mclk = I2S_GPIO_UNUSED, .bclk = I2S_BCLK, .ws = I2S_WS, .dout = I2S_DO, .din = I2S_GPIO_UNUSED }
+    };
+    i2s_channel_init_std_mode(tx_handle, &std_cfg);
+    i2s_channel_enable(tx_handle);
+}
+
+// Advanced DSP Synthesis Generator
+void run_advanced_synth() {
+    if (!is_playing) return;
+
+    const int BUF_SIZE = 128;
+    int16_t buffer[BUF_SIZE];
+    size_t bytes_written = 0;
+
+    // Handle Sequencer Clock Timing
+    if (seq_active) {
+        unsigned long now = millis();
+        unsigned long step_duration = 1000 / seq_speed;
+        if (now - last_step_time >= step_duration) {
+            last_step_time = now;
+            current_step = (current_step + 1) % 4;
+            trigger_envelope = true; // Retrigger envelope on every step
+        }
+    }
+
+    for (int i = 0; i < BUF_SIZE; i++) {
+        // 1. Process LFO Phase and Modulation Value
+        phase_lfo += (2.0 * M_PI * lfo_freq) / sample_rate;
+        if (phase_lfo >= 2.0 * M_PI) phase_lfo -= 2.0 * M_PI;
+        float lfo_val = (lfo_wave == 0) ? sin(phase_lfo) : ((sin(phase_lfo) > 0) ? 1.0 : -1.0);
+
+        // 2. Apply Sequencer + LFO Modulations to Base Pitch
+        float active_pitch = osc_pitch;
+        if (seq_active) {
+            active_pitch *= (1.0 + (seq_steps[current_step] * 0.25));
+        }
+        active_pitch += (lfo_val * lfo_depth * 200.0);
+        if (active_pitch < 20.0) active_pitch = 20.0;
+
+        // 3. Increment Audio Phase Steps
+        float inc_main = (2.0 * M_PI * active_pitch) / sample_rate;
+        float inc_sub = (2.0 * M_PI * (active_pitch * 0.5)) / sample_rate; 
+
+        phase_main += inc_main;
+        phase_sub += inc_sub;
+        if (phase_main >= 2.0 * M_PI) phase_main -= 2.0 * M_PI;
+        if (phase_sub >= 2.0 * M_PI) phase_sub -= 2.0 * M_PI;
+
+        // 4. Generate Core Waveforms
+        float main_sample = 0.0;
+        switch(wave_type) {
+            case 0: main_sample = sin(phase_main); break;
+            case 1: main_sample = (sin(phase_main) > (pulse_width * 2.0 - 1.0)) ? 1.0 : -1.0; break;
+            case 2: main_sample = (phase_main / M_PI) - 1.0; break;
+            case 3: main_sample = (phase_main < M_PI) ? (-1.0 + (2.0 * phase_main / M_PI)) : (3.0 - (2.0 * phase_main / M_PI)); break;
+        }
+
+        // Generate Sub-Oscillator (Always a deep square wave)
+        float sub_sample = (sin(phase_sub) > 0) ? 1.0 : -1.0;
+
+        // MIX FIX: Replaced typo 'sub_mix_mix' with correct variable name 'sub_osc_mix'
+        float mixed_signal = (main_sample * (1.0 - sub_osc_mix)) + (sub_sample * sub_osc_mix);
+
+        // 5. Envelope Volume Calculations (ASR State Machine)
+        if (trigger_envelope) {
+            env_time = 0.0;
+            env_is_decaying = false;
+            trigger_envelope = false;
+        }
+
+        env_time += 1.0 / sample_rate;
+        if (!env_is_decaying) {
+            if (env_time < env_attack) {
+                current_amplitude = env_time / env_attack; 
+            } else {
+                current_amplitude = 1.0;
+                env_is_decaying = true;
+                env_time = 0.0;
+            }
+        } else {
+            if (env_time < env_decay) {
+                current_amplitude = 1.0 - (env_time / env_decay); 
+            } else {
+                current_amplitude = 0.0; 
+            }
+        }
+
+        // Write Final Processed PCM data to stream cache
+        buffer[i] = (int16_t)(mixed_signal * current_amplitude * master_volume * 12000.0);
+    }
+    i2s_channel_write(tx_handle, buffer, sizeof(buffer), &bytes_written, portMAX_DELAY);
+}
+
+// Render Premium Cyberpunk Modular Console UI
+void handle_root() {
+    String html = "<html><head><meta name='viewport' content='width=device-width, initial-scale=1.0'>";
+    html += "<style>body{font-family:'Courier New', monospace; background:#0d0e12; color:#00ffcc; text-align:center; padding:10px;}";
+    html += ".rack{background:#14161d; border:3px double #00ffcc; border-radius:10px; padding:20px; display:inline-block; width:95%; max-width:800px; box-shadow:0 0 25px #00ffcc33;}";
+    html += "h2{color:#ff0055; text-shadow:0 0 10px #ff0055aa; margin-top:0;}";
+    html += ".module-grid{display:flex; flex-wrap:wrap; justify-content:space-between; gap:15px;}";
+    html += ".module{background:#1c1f2b; border:1px solid #2c3145; border-radius:6px; padding:15px; flex:1 1 220px; box-sizing:border-box;}";
+    html += ".module-title{font-size:12px; font-weight:bold; color:#ff0055; border-bottom:1px solid #2c3145; padding-bottom:5px; margin-bottom:12px; text-transform:uppercase;}";
+    html += "label{font-size:11px; display:block; margin:10px 0 4px 0;}";
+    html += "input[type='range']{-webkit-appearance:none; width:100%; height:6px; background:#111; border-radius:3px;}";
+    html += "input[type='range']::-webkit-slider-thumb{-webkit-appearance:none; width:16px; height:16px; background:#00ffcc; border-radius:50%; cursor:pointer; box-shadow:0 0 8px #00ffcc;}";
+    html += ".btn{padding:10px 20px; font-size:13px; font-weight:bold; border:1px solid #00ffcc; background:none; color:#00ffcc; border-radius:4px; cursor:pointer; margin:5px; text-transform:uppercase;}";
+    html += ".btn:hover{background:#00ffcc22;} .active{background:#ff0055 !important; color:white !important; border-color:#ff0055 !important; box-shadow:0 0 10px #ff0055;}";
+    html += ".row{width:100%; margin-bottom:15px;} hr{border-color:#2c3145;}</style>";
+    html += "<script>function update(p,v){fetch('/update?'+p+'='+v);}</script></head><body>";
+    
+    html += "<div class='rack'><h2>? MODULAR VOLTAGE SYNTHESIZER ?</h2>";
+    
+    // Transport Row
+    html += "<div class='row'>";
+    html += "<button class='btn' onclick=\"update('run','1')\">System On</button>";
+    html += "<button class='btn' onclick=\"update('run','0')\">System Off</button>";
+    html += "<button class='btn' onclick=\"update('trig','1')\">Manual Trigger</button>";
+    html += "</div><hr>";
+
+    html += "<div class='module-grid'>";
+
+    // Module 1: Master Oscillator
+    html += "<div class='module'><div class='module-title'>VCO (Oscillator)</div>";
+    html += "<label>Frequency (Hz)</label><input type='range' min='50' max='1800' value='440' oninput=\"update('f1',this.value)\">";
+    html += "<label>Pulse Width (Square)</label><input type='range' min='5' max='95' value='50' oninput=\"update('pw',this.value/100)\">";
+    html += "<label>Sub-Osc Mix (Bass)</label><input type='range' min='0' max='100' value='0' oninput=\"update('sub',this.value/100)\">";
+    html += "<label>Waveform</label>";
+    html += "<button class='btn' style='padding:5px; font-size:10px;' onclick=\"update('wave','0')\">Sine</button>";
+    html += "<button class='btn' style='padding:5px; font-size:10px;' onclick=\"update('wave','1')\">Sq</button>";
+    html += "<button class='btn' style='padding:5px; font-size:10px;' onclick=\"update('wave','2')\">Saw</button>";
+    html += "</div>";
+
+    // Module 2: LFO Modulator
+    html += "<div class='module'><div class='module-title'>LFO (Modulator)</div>";
+    html += "<label>LFO Rate (Speed)</label><input type='range' min='1' max='40' value='5' oninput=\"update('lfof',this.value)\">";
+    html += "<label>LFO Depth (Intensity)</label><input type='range' min='0' max='100' value='0' oninput=\"update('lfod',this.value/100)\">";
+    html += "<label>LFO Shape</label>";
+    html += "<button class='btn' style='padding:5px; font-size:10px;' onclick=\"update('lfow','0')\">Sine</button>";
+    html += "<button class='btn' style='padding:5px; font-size:10px;' onclick=\"update('lfow','1')\">Square</button>";
+    html += "</div>";
+
+    // Module 3: Envelope Generator
+    html += "<div class='module'><div class='module-title'>VCA Envelope</div>";
+    html += "<label>Attack Time (Rise)</label><input type='range' min='1' max='100' value='10' oninput=\"update('att',this.value/1000)\">";
+    html += "<label>Decay Time (Fade)</label><input type='range' min='10' max='1500' value='200' oninput=\"update('dec',this.value/1000)\">";
+    html += "<label>Master Volume</label><input type='range' min='0' max='100' value='20' oninput=\"update('vol',this.value/100)\">";
+    html += "</div>";
+
+    // Module 4: Step Sequencer
+    html += "<div class='module'><div class='module-title'>Step Sequencer</div>";
+    html += "<button class='btn' style='width:100%;' onclick=\"this.classList.toggle('active'); update('seq',this.classList.contains('active')?'1':'0')\">Toggle Sequencer</button>";
+    html += "<label>Sequence Speed</label><input type='range' min='1' max='15' value='4' oninput=\"update('seqs',this.value)\">";
+    html += "<label>Step 1 Pitch Shift</label><input type='range' min='0' max='8' value='1' oninput=\"update('s1',this.value)\">";
+    html += "<label>Step 2 Pitch Shift</label><input type='range' min='0' max='8' value='3' oninput=\"update('s2',this.value)\">";
+    html += "<label>Step 3 Pitch Shift</label><input type='range' min='0' max='8' value='5' oninput=\"update('s3',this.value)\">";
+    html += "<label>Step 4 Pitch Shift</label><input type='range' min='0' max='8' value='7' oninput=\"update('s4',this.value)\">";
+    html += "</div>";
+
+    html += "</div></div></body></html>";
+    server.send(200, "text/html", html);
+}
+
+// Handle Background Client Updates Instantly
+void handle_update() {
+    if (server.hasArg("run"))   is_playing = (server.arg("run").toInt() == 1);
+    if (server.hasArg("trig"))  trigger_envelope = true;
+    if (server.hasArg("f1"))    osc_pitch = server.arg("f1").toFloat();
+    if (server.hasArg("pw"))    pulse_width = server.arg("pw").toFloat();
+    if (server.hasArg("sub"))   sub_osc_mix = server.arg("sub").toFloat();
+    if (server.hasArg("wave"))  wave_type = server.arg("wave").toInt();
+    if (server.hasArg("lfof"))  lfo_freq = server.arg("lfof").toFloat();
+    if (server.hasArg("lfod"))  lfo_depth = server.arg("lfod").toFloat();
+    if (server.hasArg("lfow"))  lfo_wave = server.arg("lfow").toInt();
+    if (server.hasArg("att"))   env_attack = server.arg("att").toFloat();
+    if (server.hasArg("dec"))   env_decay = server.arg("dec").toFloat();
+    if (server.hasArg("vol"))   master_volume = server.arg("vol").toFloat();
+    if (server.hasArg("seq"))   { seq_active = (server.arg("seq").toInt() == 1); current_step = 0; }
+    if (server.hasArg("seqs"))  seq_speed = server.arg("seqs").toFloat();
+    if (server.hasArg("s1"))    seq_steps[0] = server.arg("s1").toInt();
+    if (server.hasArg("s2"))    seq_steps[1] = server.arg("s2").toInt();
+    if (server.hasArg("s3"))    seq_steps[2] = server.arg("s3").toInt();
+    if (server.hasArg("s4"))    seq_steps[3] = server.arg("s4").toInt();
+
+    server.send(200, "text/plain", "OK");
+}
+
+void setup() {
+    Serial.begin(115200);
+    init_i2s_hardware();
+
+    WiFi.begin(ssid, password);
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.println("\nSystem Core Interfaced Network Bound!");
+    Serial.print("Access Panel: http://");
+    Serial.println(WiFi.localIP());
+
+    server.on("/", handle_root);
+    server.on("/update", handle_update);
+    server.begin();
+}
+
+void loop() {
+    server.handleClient();
+    run_advanced_synth();
+}
